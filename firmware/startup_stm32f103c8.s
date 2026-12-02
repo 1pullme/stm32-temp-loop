@@ -26,9 +26,10 @@ g_pfnVectors:
     .word  0
     .word  Default_Handler        /* PendSV     */
     .word  SysTick_Handler        /* SysTick    */
-    .rept  32
+    .rept  37
     .word  Default_Handler
     .endr
+    .word  USART1_Handler         /* IRQ 37: USART1 */
 
     .text
     .thumb_func

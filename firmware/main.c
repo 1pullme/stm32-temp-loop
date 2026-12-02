@@ -18,6 +18,8 @@
 
 #include <stdint.h>
 
+#include "modbus_rtu.h"
+
 #define REG32(addr)   (*(volatile uint32_t *)(addr))
 
 /* RCC */
@@ -66,6 +68,10 @@
 
 /* SysTick */
 #define SYSTICK_CTRL    REG32(0xE000E010UL)
+
+/* NVIC（Cortex-M3 内核外设） */
+#define NVIC_ISER1      REG32(0xE000E104UL)
+#define USART1_IRQn     37UL
 #define SYSTICK_LOAD    REG32(0xE000E014UL)
 #define SYSTICK_VAL     REG32(0xE000E018UL)
 
@@ -82,6 +88,23 @@
  * 0 = 硬件 PWM（TIM2_CH1 → PA5，实物板子用这个）
  * Proteus 的 STM32 模型不驱动 TIM2 的复用输出，所以仿真用 1 */
 #define USE_SOFT_PWM     1
+
+/* ---- Modbus 保持寄存器映射（地址 = 数组下标） ---- */
+enum {
+    MB_REG_TEMP_X10 = 0,   /* RO  当前温度 ×10      */
+    MB_REG_SET_X10  = 1,   /* RW  设定温度 ×10      */
+    MB_REG_PWM_PCT  = 2,   /* RO  PWM 占空比 %      */
+    MB_REG_KP_X10   = 3,   /* RW  Kp ×10            */
+    MB_REG_KI_X10   = 4,   /* RW  Ki ×10            */
+    MB_REG_KD_X10   = 5,   /* RW  Kd ×10            */
+    MB_REG_ENABLE   = 6,   /* RW  0=停止 1=运行     */
+    MB_REG_VERSION  = 7    /* RO  固件版本 0x0101   */
+};
+
+#define MB_SLAVE_ADDR   1
+#define FW_VERSION      0x0101
+
+static mb_t g_mb;
 
 volatile uint32_t g_tick_ms = 0;
 static   uint32_t g_sysclk  = 8000000UL;
@@ -184,7 +207,11 @@ static void uart_init(void)
 {
     RCC_APB2ENR |= (1UL << 14);
     USART1_BRR = g_sysclk / 115200UL;         /* 72MHz→625, 8MHz→69 */
-    USART1_CR1 = (1UL << 13) | (1UL << 3) | (1UL << 2);
+    USART1_CR1 = (1UL << 13)   /* UE  */
+               | (1UL << 5)    /* RXNEIE：接收中断 */
+               | (1UL << 3)    /* TE  */
+               | (1UL << 2);   /* RE  */
+    NVIC_ISER1 = (1UL << (USART1_IRQn - 32UL));
 }
 
 static void uart_send_char(char c)
@@ -192,6 +219,20 @@ static void uart_send_char(char c)
     /* 等 TXE，但带兜底：个别仿真模型不置位也不至于卡死 */
     for (uint32_t g = 0; !(USART1_SR & (1UL << 7)) && (g < 1000000UL); g++) { }
     USART1_DR = (uint8_t)c;
+}
+
+static void uart_send_bytes(const uint8_t *data, uint16_t len)
+{
+    for (uint16_t i = 0; i < len; ++i) { uart_send_char((char)data[i]); }
+}
+
+/* USART1 接收中断：每个字节喂给 Modbus 从机 */
+void USART1_Handler(void)
+{
+    if (USART1_SR & (1UL << 5)) {             /* RXNE */
+        uint8_t b = (uint8_t)(USART1_DR & 0xFFUL);
+        mb_feed(&g_mb, b, g_tick_ms);
+    }
 }
 
 static void uart_send_str(const char *s)
@@ -357,21 +398,47 @@ int main(void)
 
     pid_init(&g_pid, 6.0f, 0.4f, 0.2f, TEMP_SET_POINT, 0.0f, 100.0f);
 
+    /* Modbus 从机：地址 1，默认寄存器值 */
+    mb_init(&g_mb, MB_SLAVE_ADDR);
+    g_mb.regs[MB_REG_SET_X10] = (uint16_t)(TEMP_SET_POINT * 10.0f);
+    g_mb.regs[MB_REG_KP_X10]  = 60;    /* Kp = 6.0  */
+    g_mb.regs[MB_REG_KI_X10]  = 4;     /* Ki = 0.4  */
+    g_mb.regs[MB_REG_KD_X10]  = 2;     /* Kd = 0.2  */
+    g_mb.regs[MB_REG_ENABLE]  = 1;
+    g_mb.regs[MB_REG_VERSION] = FW_VERSION;
+
     uart_send_str("\r\n=== Temp Loop Control Ready ===\r\n");
 
     uint32_t last = 0;
 
     while (1)
     {
+        /* ---- Modbus：随时响应主站，最坏延迟 = 帧间隔 5ms ---- */
+        uint16_t rx;
+        USART1_CR1 &= ~(1UL << 5);            /* 处理期间关 RXNE，避免与 ISR 抢缓冲 */
+        rx = mb_poll(&g_mb, g_tick_ms);
+        USART1_CR1 |=  (1UL << 5);
+        if (rx > 0) { uart_send_bytes(g_mb.tx, rx); }
+
         if ((g_tick_ms - last) >= 200UL)
         {
             last = g_tick_ms;
 
+            /* 主站可以随时改设定值和 PID 参数 */
+            g_pid.target = (float)g_mb.regs[MB_REG_SET_X10] / 10.0f;
+            g_pid.kp     = (float)g_mb.regs[MB_REG_KP_X10]  / 10.0f;
+            g_pid.ki     = (float)g_mb.regs[MB_REG_KI_X10]  / 10.0f;
+            g_pid.kd     = (float)g_mb.regs[MB_REG_KD_X10]  / 10.0f;
+            uint8_t enabled = (g_mb.regs[MB_REG_ENABLE] != 0);
+
             uint16_t adc  = adc_read();
             float    temp = (float)adc / ADC_MAX * TEMP_MAX;
-            float    out  = pid_calc(&g_pid, temp);
+            float    out  = enabled ? pid_calc(&g_pid, temp) : 0.0f;
 
             pwm_set_duty(out);
+
+            g_mb.regs[MB_REG_TEMP_X10] = (uint16_t)(temp * 10.0f + 0.5f);
+            g_mb.regs[MB_REG_PWM_PCT]  = (uint16_t)(out + 0.5f);
 
             uart_send_str("T=");
             uart_send_f1(temp);

@@ -18,11 +18,11 @@ $sizer   = Join-Path $bin 'arm-none-eabi-size.exe'
 Push-Location $PSScriptRoot
 try {
     $args = @(
-        '-mcpu=cortex-m3', '-mthumb', '-O2', '-g',
+        '-mcpu=cortex-m3', '-mthumb', '-O2', '-g', '-ffreestanding',
         '-ffunction-sections', '-fdata-sections',
         '-Wall',
         '-nostdlib', '-T', 'stm32f103c8.ld',
-        'startup_stm32f103c8.s', 'main.c',
+        'startup_stm32f103c8.s', 'main.c', 'modbus_rtu.c',
         '-Wl,--gc-sections', '-Wl,-Map=temp_loop.map',
         '-Wl,--start-group', '-lgcc', '-Wl,--end-group',
         '-o', 'temp_loop.elf'
