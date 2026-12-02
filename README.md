@@ -106,8 +106,6 @@ firmware/
   startup_stm32f103c8.s  最小启动文件（向量表 + 复位入口）
   stm32f103c8.ld         链接脚本（64K Flash / 20K RAM）
   build.ps1              编译脚本（gcc → elf → hex）
-docs/
-  images/                运行截图
 ```
 
 ## 后续计划
