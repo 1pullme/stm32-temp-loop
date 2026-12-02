@@ -1,0 +1,12 @@
+# build output
+firmware/*.elf
+firmware/*.hex
+firmware/*.map
+firmware/*.o
+firmware/*.d
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
